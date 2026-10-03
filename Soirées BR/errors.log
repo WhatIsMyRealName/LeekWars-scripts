@@ -1,2 +1,26 @@
-51309112 : No data
-51309141 : No data
+53894875 : HTTP 409 Conflict for url: https://leekwars.com/api/fight/get/53894875
+Response body: "fight_with_secret_trophy"
+53894985 : HTTP 409 Conflict for url: https://leekwars.com/api/fight/get/53894985
+Response body: "fight_with_secret_trophy"
+53894992 : HTTP 409 Conflict for url: https://leekwars.com/api/fight/get/53894992
+Response body: "fight_with_secret_trophy"
+53895151 : HTTP 409 Conflict for url: https://leekwars.com/api/fight/get/53895151
+Response body: "fight_with_secret_trophy"
+53895203 : HTTP 409 Conflict for url: https://leekwars.com/api/fight/get/53895203
+Response body: "fight_with_secret_trophy"
+53895232 : HTTP 409 Conflict for url: https://leekwars.com/api/fight/get/53895232
+Response body: "fight_with_secret_trophy"
+53895242 : HTTP 409 Conflict for url: https://leekwars.com/api/fight/get/53895242
+Response body: "fight_with_secret_trophy"
+53895297 : HTTP 409 Conflict for url: https://leekwars.com/api/fight/get/53895297
+Response body: "fight_with_secret_trophy"
+53895559 : HTTP 409 Conflict for url: https://leekwars.com/api/fight/get/53895559
+Response body: "fight_with_secret_trophy"
+53896096 : HTTP 409 Conflict for url: https://leekwars.com/api/fight/get/53896096
+Response body: "fight_with_secret_trophy"
+53896115 : HTTP 409 Conflict for url: https://leekwars.com/api/fight/get/53896115
+Response body: "fight_with_secret_trophy"
+53896300 : HTTP 409 Conflict for url: https://leekwars.com/api/fight/get/53896300
+Response body: "fight_with_secret_trophy"
+53896364 : HTTP 409 Conflict for url: https://leekwars.com/api/fight/get/53896364
+Response body: "fight_with_secret_trophy"

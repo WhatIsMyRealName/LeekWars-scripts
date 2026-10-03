@@ -1,11 +1,13 @@
-"""Collecte les combats des soirées et calcule les classements décrits dans le README."""
+"""Collecte les combats des soirées et calcule les classements décrits dans le README.
 
-import requests
+Aucune authentification requise, sauf en cas de combat avec trophée secret qu'il faudra alors vérifier manuellement."""
+
 import json
 import os
 import time
-from http import HTTPStatus
-from typing import Any, TypedDict
+from copy import deepcopy
+from typing import Any, Literal, TypedDict, cast
+import requests
 
 # Collecte sans authentification ; tous les délais sont en secondes.
 API_BASE: str = "https://leekwars.com/api"
@@ -34,16 +36,17 @@ ACTION_SET_WEAPON: int = 13 # [type, template de l'arme]
 ACTION_USE_WEAPON: int = 16 # [type, cellule, résultat]
 
 AUTHORIZED_FIGHT_TYPES: set[int] = {FIGHT_TYPE_BATTLE_ROYALE, FIGHT_TYPE_WAR, FIGHT_TYPE_CHEST_HUNT, FIGHT_TYPE_COLOSSUS}
-FIGHT_TYPE_NAMES: dict[int, str] = {
-    FIGHT_TYPE_BATTLE_ROYALE: "Battle royale",
-    FIGHT_TYPE_WAR: "Guerre",
-    FIGHT_TYPE_CHEST_HUNT: "Chasse aux coffres",
-    FIGHT_TYPE_COLOSSUS: "Colosse",
+CHESTS_KEY: str = "Coffres"
+BuildType = Literal["impose", "libre"]
+IMPOSED_BUILD_RANGES: tuple[tuple[int, int], ...] = ((51308657, 51309148),(53894727, 53895423))
+FREE_BUILD_RANGES: tuple[tuple[int, int], ...] = ((53895424, 53896732),)
+BUILD_RANGES: dict[BuildType, tuple[tuple[int, int], ...]] = {
+    "impose": IMPOSED_BUILD_RANGES,
+    "libre": FREE_BUILD_RANGES,
 }
-CHESTS_NAME: str = "Coffres"
 
-# Règles de la soirée : identifiants "template" des actions, pas les constantes WEAPON_*/CHIP_*.
-# Les noms ci-dessous sont ceux de /weapon/get-all et /chip/get-all.
+# Règles de la soirée : identifiants "template" des items, pas les constantes WEAPON_*/CHIP_*.
+# cf. /weapon/get-all et /chip/get-all.
 AUTHORIZED_WEAPONS: set[int] = {
     8,  # flame_thrower
     16, # axe
@@ -75,8 +78,8 @@ CARACS: dict[str, int] = {
 }
 
 ELO_INITIAL: float = 1500.0
-ELO_K_FACTOR: float = 15.0 # Coefficient par confrontation gagnant/perdant.
-ELO_SCALE: float = 400.0 # Écart d'ELO donnant un rapport de probabilités ELO_LOGISTIC_BASE contre 1.
+ELO_K_FACTOR: float = 15.0
+ELO_SCALE: float = 400.0
 ELO_LOGISTIC_BASE: float = 10.0
 ELO_DISPLAY_PRECISION: int = 2
 
@@ -85,42 +88,131 @@ class Scores(TypedDict):
     COUNT: dict[str, int]
     WINS: dict[str, int]
 
-class SavedResults(Scores):
-    BY_TYPE: dict[str, Scores]
+class Farmer(TypedDict):
+    id: int
+    name: str
+
+class FightLeek(TypedDict):
+    id: int
+    name: str
+    farmer: int
+
+class FightChest(TypedDict):
+    id: int
+    name: str
+    chest: bool
+    chest_type: int
+
+class TrophyAward(TypedDict):
+    farmer: Farmer
+    trophy: int
+    name: str
+
+class FightData(TypedDict):
+    id: int
+    type: int
+    context: int
+    winner: int
+    leeks1: list[FightLeek | FightChest]
+    leeks2: list[FightLeek | FightChest]
+    farmers1: dict[str, Farmer] | list[Farmer]
+    farmers2: dict[str, Farmer] | list[Farmer]
+    data: dict[str, Any]
+    trophies: list[TrophyAward]
+    report: Any
+
+class PairStats(TypedDict):
+    FIGHTS: int
+    WINS: int
+
+WarPairs = dict[str, dict[str, PairStats]]
+
+class SavedResults(TypedDict):
+    RANKINGS: dict[str, Scores]
+    PARTICIPANT_NAMES: dict[str, str]
+    WAR_ALLIES: WarPairs
+    WAR_ENEMIES: WarPairs
+
+class RankingDefinition(TypedDict):
+    key: str
+    title: str
+    fight_type: int | None
+    build_type: BuildType
+
+RANKING_DEFINITIONS: tuple[RankingDefinition, ...] = (
+    {"key": "general_impose", "title": "Général — build imposé", "fight_type": None, "build_type": "impose"},
+    {"key": "guerre_impose", "title": "Guerre — build imposé", "fight_type": FIGHT_TYPE_WAR, "build_type": "impose"},
+    {"key": "br_impose", "title": "BR — build imposé", "fight_type": FIGHT_TYPE_BATTLE_ROYALE, "build_type": "impose"},
+    {"key": "colosse_impose", "title": "Colosse — build imposé", "fight_type": FIGHT_TYPE_COLOSSUS, "build_type": "impose"},
+    {"key": "chasse_coffres_impose", "title": "Chasse aux coffres — build imposé", "fight_type": FIGHT_TYPE_CHEST_HUNT, "build_type": "impose"},
+    {"key": "general_libre", "title": "Général — build libre", "fight_type": None, "build_type": "libre"},
+    {"key": "guerre_libre", "title": "Guerre — build libre", "fight_type": FIGHT_TYPE_WAR, "build_type": "libre"},
+    {"key": "br_libre", "title": "BR — build libre", "fight_type": FIGHT_TYPE_BATTLE_ROYALE, "build_type": "libre"},
+    {"key": "colosse_libre", "title": "Colosse — build libre", "fight_type": FIGHT_TYPE_COLOSSUS, "build_type": "libre"},
+    {"key": "chasse_coffres_libre", "title": "Chasse aux coffres — build libre", "fight_type": FIGHT_TYPE_CHEST_HUNT, "build_type": "libre"},
+)
+RANKING_KEY_BY_TYPE_AND_BUILD: dict[tuple[int | None, BuildType], str] = {
+    (definition["fight_type"], definition["build_type"]): definition["key"]
+    for definition in RANKING_DEFINITIONS
+}
 
 RESULTS_PATH: str = RESULTS_OUTPUT_PATH # Résultats à reprendre ; vide pour repartir de zéro.
-DATA_PATH: str = "" # Archive déjà filtrée ; vide pour télécharger une plage d'identifiants.
+DATA_PATH: str = RAW_DATA_OUTPUT_PATH # Archive déjà filtrée ; vide pour télécharger une plage d'identifiants.
 results_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), RESULTS_PATH)
 if RESULTS_PATH:
     with open(results_path, "r", encoding="utf-8") as f:
-        past_results: SavedResults = json.load(f)
-    COUNT: dict[str, int] = past_results["COUNT"]
-    WINS: dict[str, int] = past_results["WINS"]
-    ELOs: dict[str, float] = past_results["ELOs"]
-    SCORES_BY_TYPE: dict[int, Scores] = {fight_type: past_results["BY_TYPE"][str(fight_type)] for fight_type in FIGHT_TYPE_NAMES}
+        past_results: SavedResults = cast(SavedResults, json.load(f))
+    SCORES: dict[str, Scores] = past_results["RANKINGS"]
+    PARTICIPANT_NAMES: dict[str, str] = past_results["PARTICIPANT_NAMES"]
 else:
-    COUNT = {}
-    WINS = {}
-    ELOs = {}
-    SCORES_BY_TYPE = {fight_type: Scores(ELOs={}, COUNT={}, WINS={}) for fight_type in FIGHT_TYPE_NAMES}
+    SCORES = {definition["key"]: Scores(ELOs={}, COUNT={}, WINS={}) for definition in RANKING_DEFINITIONS}
+    PARTICIPANT_NAMES = {}
+WAR_ALLIES: WarPairs = {}
+WAR_ENEMIES: WarPairs = {}
+PREVIOUS_SCORES: dict[str, Scores] = deepcopy(SCORES)
 TOTAL_TROPHIES: int = 0 # Totaux de cette exécution uniquement.
 TOTAL_CHESTS: int = 0
+TROPHIES_BY_FARMER: dict[str, dict[str, str]] = {}
 
-def get_fight_data(fight_id: int) -> dict[str, Any] | None:
-    """Télécharge un rapport public ; renvoie None après épuisement des tentatives."""
-    url = f"{API_BASE}/fight/get/{fight_id}"
-    for t in range(MAX_RETRIES):
-        try:
-            resp = requests.get(url, timeout=REQUEST_TIMEOUT)
-            text = resp.text
-            if resp.status_code == HTTPStatus.OK:
-                return json.loads(text)
-            else:
-                print(f"[{fight_id}] HTTP {resp.status_code} ({t}/{MAX_RETRIES})")
-        except Exception as e:
-            print(f"[FIGHT {fight_id}] Erreur de connexion : {e}")
-            time.sleep(DELAY_ERROR)
-    return None
+def get_fight_data(fight_id: int) -> FightData:
+    """Télécharge un rapport public."""
+    response: requests.Response = requests.get(
+        f"{API_BASE}/fight/get/{fight_id}", timeout=REQUEST_TIMEOUT
+    )
+    if response.status_code >= 400:
+        raise requests.HTTPError(
+            f"HTTP {response.status_code} {response.reason} for url: {response.url}\n"
+            f"Response body: {response.text}",
+            response=response,
+        )
+    return cast(FightData, response.json())
+
+
+def validate_build_ranges() -> None:
+    """Vérifie que les plages inclusives sont valides et disjointes."""
+    ranges: list[tuple[int, int, BuildType]] = []
+    for build_type, build_ranges in BUILD_RANGES.items():
+        for start_id, end_id in build_ranges:
+            if start_id > end_id:
+                raise ValueError(f"Plage d'IDs inversée pour le build {build_type} : {start_id}-{end_id}")
+            for previous_start, previous_end, previous_build in ranges:
+                if start_id <= previous_end and previous_start <= end_id:
+                    raise ValueError(
+                        f"Plages d'IDs chevauchantes entre les builds {previous_build} et {build_type}."
+                    )
+            ranges.append((start_id, end_id, build_type))
+
+
+def get_build_type(fight_id: int) -> BuildType:
+    """Associe un combat à l'unique build couvrant son ID."""
+    matching_builds: list[BuildType] = [
+        build_type
+        for build_type, build_ranges in BUILD_RANGES.items()
+        if any(start_id <= fight_id <= end_id for start_id, end_id in build_ranges)
+    ]
+    if len(matching_builds) != 1:
+        raise ValueError(f"L'ID de combat {fight_id} doit appartenir à une seule plage de build.")
+    return matching_builds[0]
 
 def check_items(actions: list[list[Any]], player_ids: set[int]) -> bool:
     """Vérifie les équipements utilisés par les joueurs, hors invocations et coffres."""
@@ -142,172 +234,416 @@ def check_items(actions: list[list[Any]], player_ids: set[int]) -> bool:
                     return False
     return True
 
-def is_valid_BR(data: dict[str, Any]) -> bool:
-    """Filtre le contexte, le mode, les caractéristiques initiales et les utilisations d'objets."""
-    if not (data["type"] in AUTHORIZED_FIGHT_TYPES and data["context"] == FIGHT_CONTEXT_GARDEN):
-        return False
+def is_garden_fight(data: FightData) -> bool:
+    """Retient les quatre modes autorisés dans le contexte du potager."""
+    return data["type"] in AUTHORIZED_FIGHT_TYPES and data["context"] == FIGHT_CONTEXT_GARDEN
+
+
+def is_valid_imposed_build(data: FightData) -> bool:
+    """Vérifie les caractéristiques initiales et les objets utilisés en build imposé."""
     # La RAM et les cœurs ne sont pas contrôlés.
     player_ids: set[int] = set()
     for leek in data["data"]["leeks"]:
         if leek["type"] != ENTITY_LEEK:
             continue
         player_ids.add(leek["id"])
-        for carac in CARACS.keys():
-            if leek[carac] > CARACS[carac]:
+        for carac, maximum in CARACS.items():
+            if leek[carac] > maximum:
                 return False
-    return check_items(data["data"]["actions"], player_ids)
+    actions: list[list[Any]] = cast(list[list[Any]], data["data"]["actions"])
+    return check_items(actions, player_ids)
 
-def get_BRs_data(start_id: int, end_id: int, save_path: str = RAW_DATA_OUTPUT_PATH, log_path: str = ERROR_LOG_PATH) -> dict[int, dict[str, Any]]:
-    """Télécharge et filtre une plage inclusive ; sauvegarde les rapports sans leurs actions."""
-    all_battle_royale: dict[int, dict[str, Any]] = {}
+def get_fights_data(
+    start_id: int,
+    end_id: int,
+    save_path: str = RAW_DATA_OUTPUT_PATH,
+    error_log_path: str = ERROR_LOG_PATH,
+) -> dict[int, FightData]:
+    """Télécharge les combats concernés et sauvegarde les rapports sans leurs actions."""
+    saved_fights: dict[int, FightData] = {}
     error_log: list[tuple[int, str]] = []
     for fight_id in range(start_id, end_id + 1):
-        data = get_fight_data(fight_id)
-        if data is None:
-            error_log.append((fight_id, "No data"))
+        last_error: str = ""
+        for attempt in range(1, MAX_RETRIES + 1):
+            try:
+                data: FightData = get_fight_data(fight_id)
+            except requests.RequestException as error:
+                last_error = str(error)
+                print(f"[{fight_id}] Tentative {attempt}/{MAX_RETRIES} : {last_error}")
+                if attempt < MAX_RETRIES:
+                    time.sleep(DELAY_ERROR)
+            else:
+                break
+        else:
+            error_log.append((fight_id, last_error))
             continue
-        if is_valid_BR(data):
-            data["data"]["map"] = None
-            data["data"]["ops"] = None
-            data["data"]["actions"] = None # Actions vérifiées, mais non conservées car très volumineuses
-            data["report"] = None
-            all_battle_royale[fight_id] = data
+
         time.sleep(DELAY_OK)
+        if is_garden_fight(data):
+            build_type: BuildType = get_build_type(fight_id)
+            if build_type == "libre" or is_valid_imposed_build(data):
+                data["data"]["map"] = None
+                data["data"]["ops"] = None
+                data["data"]["actions"] = None # Vérifiées en build imposé, mais volumineuses.
+                data["report"] = None
+                saved_fights[fight_id] = data
         if fight_id % CHECKPOINT_INTERVAL == 0:
             with open(save_path, "w", encoding="utf-8") as f:
-                json.dump(all_battle_royale, f, indent=2, ensure_ascii=False)
+                json.dump(saved_fights, f, indent=2, ensure_ascii=False)
             print(f"[RECUPERATION DES DONNES] Sauvegarde intermédiaire ({fight_id}/{end_id})")
     with open(save_path, "w", encoding="utf-8") as f:
-        json.dump(all_battle_royale, f, indent=2, ensure_ascii=False)
-    print(f"[RECUPERATION DES DONNES] TERMINE - {len(all_battle_royale)} BR enregistrées.")
+        json.dump(saved_fights, f, indent=2, ensure_ascii=False)
+    print(f"[RECUPERATION DES DONNES] TERMINE - {len(saved_fights)} combats enregistrés.")
     if error_log:
-        with open(log_path, "w") as f:
-            for entry in error_log:
-                f.write(f"{entry[0]} : {entry[1]}\n")
-        print(f"[LOG] {len(error_log)} erreurs trouvées et enregistrées dans {log_path}.")
-    return all_battle_royale
+        with open(error_log_path, "w", encoding="utf-8") as f:
+            for fight_id, error in error_log:
+                f.write(f"{fight_id} : {error}\n")
+        print(f"[LOG] {len(error_log)} erreurs trouvées et enregistrées dans {error_log_path}.")
+    return saved_fights
 
 def p(diff: float) -> float:
     """Probabilité de victoire attendue pour l'écart ELO du gagnant moins celui du perdant."""
     return 1 / (1 + ELO_LOGISTIC_BASE ** (-diff / ELO_SCALE))
 
-def get_fight_results(fight_data: dict[str, Any]) -> tuple[list[str], list[str]]:
-    """Renvoie les gagnants et perdants, avec un seul participant pour tous les coffres.
+class FightParticipants(TypedDict):
+    names: dict[str, str]
+    owner_by_leek_id: dict[str, str]
+    team1: list[str]
+    team2: list[str]
 
-    Un coffre survivant suffit en chasse aux coffres ; dans les autres modes,
-    les coffres ne gagnent que si aucun joueur ne survit. Sinon ils sont perdants.
-    """
-    names: dict[str, str] = {str(leek["id"]): leek["name"] for leek in fight_data["leeks1"] + fight_data["leeks2"]}
-    dead: dict[str, bool] = fight_data["data"]["dead"]
-    chest_ids: set[str] = dead.keys() - names.keys()
+
+def get_fight_participants(fight_data: FightData) -> FightParticipants:
+    """Associe chaque poireau à l'ID et au nom de son éleveur."""
+    farmer_names: dict[str, str] = {}
+    for farmer_group in (fight_data["farmers1"], fight_data["farmers2"]):
+        farmers = farmer_group.values() if isinstance(farmer_group, dict) else farmer_group
+        for farmer in farmers:
+            farmer_names[str(farmer["id"])] = farmer["name"]
+
+    names: dict[str, str] = {}
+    owner_by_leek_id: dict[str, str] = {}
+    team1: list[str] = []
+    team2: list[str] = []
+    for team, leeks in ((team1, fight_data["leeks1"]), (team2, fight_data["leeks2"])):
+        for leek in leeks:
+            if "farmer" not in leek:
+                continue
+            owner_id: str = str(leek["farmer"])
+            team.append(owner_id)
+            names[owner_id] = farmer_names[owner_id]
+            owner_by_leek_id[str(leek["id"])] = owner_id
+    return FightParticipants(
+        names=names,
+        owner_by_leek_id=owner_by_leek_id,
+        team1=team1,
+        team2=team2,
+    )
+
+
+def get_fight_results(
+    fight_data: FightData,
+    participants: FightParticipants,
+) -> tuple[list[str], list[str]]:
+    """Renvoie les éleveurs et les coffres gagnants et perdants du combat."""
+    dead: dict[str, bool] = cast(dict[str, bool], fight_data["data"]["dead"])
+    chest_ids: set[str] = dead.keys() - participants["owner_by_leek_id"].keys()
     chests_alive: bool = any(not dead[chest_id] for chest_id in chest_ids)
-    players_alive: bool = any(not dead[player_id] for player_id in names)
-    if chests_alive and (fight_data["type"] == FIGHT_TYPE_CHEST_HUNT or not players_alive):
-        return [CHESTS_NAME], list(names.values())
+    players_alive: bool = any(not dead[leek_id] for leek_id in participants["owner_by_leek_id"])
+
+    if chests_alive and (
+        fight_data["type"] == FIGHT_TYPE_CHEST_HUNT
+        or (fight_data["type"] != FIGHT_TYPE_BATTLE_ROYALE and not players_alive)
+    ):
+        return [CHESTS_KEY], participants["team1"] + participants["team2"]
 
     winners: list[str] = []
     losers: list[str] = []
     if fight_data["type"] in (FIGHT_TYPE_WAR, FIGHT_TYPE_COLOSSUS):
-        team1: list[str] = [leek["name"] for leek in fight_data["leeks1"]]
-        team2: list[str] = [leek["name"] for leek in fight_data["leeks2"]]
-        # Toute l'équipe gagne, même ses joueurs morts pendant le combat.
+        # Toute l'équipe officiellement gagnante gagne, même ses joueurs morts.
         if fight_data["winner"] == WINNER_TEAM_1:
-            winners, losers = team1, team2
+            # Les coffres sont ajoutés ensuite aux résultats, sans modifier les équipes.
+            winners, losers = participants["team1"].copy(), participants["team2"].copy()
         elif fight_data["winner"] == WINNER_TEAM_2:
-            winners, losers = team2, team1
+            winners, losers = participants["team2"].copy(), participants["team1"].copy()
         else:
-            losers = team1 + team2
+            losers = participants["team1"] + participants["team2"]
     else:
-        # BR et chasse aux coffres : les survivants gagnent si les coffres n'ont pas gagné.
-        for player_id, name in names.items():
-            if dead[player_id]:
-                losers.append(name)
+        # En BR et en chasse aux coffres, les poireaux survivants gagnent.
+        for leek_id, owner_id in participants["owner_by_leek_id"].items():
+            if dead[leek_id]:
+                losers.append(owner_id)
             else:
-                winners.append(name)
-    if chest_ids:
-        losers.append(CHESTS_NAME)
+                winners.append(owner_id)
+
+    if fight_data["type"] == FIGHT_TYPE_BATTLE_ROYALE and chests_alive:
+        winners.append(CHESTS_KEY)
+    elif chest_ids:
+        losers.append(CHESTS_KEY)
     return winners, losers
 
-def analyse_BR(fight_data: dict[str, Any]) -> None:
-    """Met à jour les scores globaux, ceux du mode et les totaux de cette exécution."""
-    global TOTAL_TROPHIES, TOTAL_CHESTS
-    TOTAL_TROPHIES += len(fight_data["trophies"])
-    for e in fight_data["data"]["leeks"]:
-        if e["type"] == ENTITY_CHEST:
-            TOTAL_CHESTS += 1
-    winners, losers = get_fight_results(fight_data)
-    update_scores(winners, losers, Scores(ELOs=ELOs, COUNT=COUNT, WINS=WINS))
-    update_scores(winners, losers, SCORES_BY_TYPE[fight_data["type"]])
 
 def update_scores(winners: list[str], losers: list[str], scores: Scores) -> None:
-    """Compte les participations et transfère les ELO entre gagnants et perdants.
-
-    Les deux listes contiennent des participants uniques et disjoints.
-    Sans gagnant, les ELO existants restent inchangés et aucune victoire n'est ajoutée.
-    """
+    """Compte une participation par éleveur et transfère les ELO entre résultats opposés."""
     ELOs, COUNT, WINS = scores["ELOs"], scores["COUNT"], scores["WINS"]
     participants: list[str] = winners + losers
-    for name in participants:
-        if name not in ELOs:
-            ELOs[name] = ELO_INITIAL
-            COUNT[name] = 0
-            WINS[name] = 0
-        COUNT[name] += 1
+    for participant_id in participants:
+        if participant_id not in ELOs:
+            ELOs[participant_id] = ELO_INITIAL
+            COUNT[participant_id] = 0
+            WINS[participant_id] = 0
+        COUNT[participant_id] += 1
     if not winners:
         return
 
     # Calculer toutes les variations à partir des ELO d'avant le combat.
-    elo_changes: dict[str, float] = {name: 0.0 for name in participants}
+    elo_changes: dict[str, float] = {participant_id: 0.0 for participant_id in participants}
     for winner in winners:
         WINS[winner] += 1
         for loser in losers:
             elo_diff: float = ELO_K_FACTOR * (1 - p(ELOs[winner] - ELOs[loser]))
             elo_changes[winner] += elo_diff
             elo_changes[loser] -= elo_diff
-    for name, change in elo_changes.items():
-        ELOs[name] += change
+    for participant_id, change in elo_changes.items():
+        ELOs[participant_id] += change
 
-def print_scores(title: str, scores: Scores) -> None:
-    """Affiche le classement par ELO décroissant et les compteurs cumulés."""
+
+def update_pair(
+    pairs: WarPairs,
+    participant_id: str,
+    partner_id: str,
+    participant_won: bool,
+) -> None:
+    """Ajoute le résultat d'un combat partagé à un partenaire."""
+    partners: dict[str, PairStats] = pairs.setdefault(participant_id, {})
+    stats: PairStats = partners.setdefault(partner_id, PairStats(FIGHTS=0, WINS=0))
+    stats["FIGHTS"] += 1
+    if participant_won:
+        stats["WINS"] += 1
+
+
+def update_war_relationships(fight_data: FightData, participants: FightParticipants) -> None:
+    """Ajoute les résultats de guerre de l'exécution courante pour chaque partenaire."""
+    team1_won: bool = fight_data["winner"] == WINNER_TEAM_1
+    team2_won: bool = fight_data["winner"] == WINNER_TEAM_2
+    team1, team2 = participants["team1"], participants["team2"]
+
+    for index, participant_id in enumerate(team1):
+        for partner_id in team1[index + 1:]:
+            update_pair(WAR_ALLIES, participant_id, partner_id, team1_won)
+            update_pair(WAR_ALLIES, partner_id, participant_id, team1_won)
+        for opponent_id in team2:
+            update_pair(WAR_ENEMIES, participant_id, opponent_id, team1_won)
+            update_pair(WAR_ENEMIES, opponent_id, participant_id, team2_won)
+
+    for index, participant_id in enumerate(team2):
+        for partner_id in team2[index + 1:]:
+            update_pair(WAR_ALLIES, participant_id, partner_id, team2_won)
+            update_pair(WAR_ALLIES, partner_id, participant_id, team2_won)
+
+
+def analyse_fight(fight_data: FightData) -> None:
+    """Met à jour les classements, les relations de guerre et les trophées."""
+    global TOTAL_TROPHIES, TOTAL_CHESTS
+    build_type: BuildType = get_build_type(fight_data["id"])
+    participants: FightParticipants = get_fight_participants(fight_data)
+    PARTICIPANT_NAMES.update(participants["names"])
+
+    TOTAL_TROPHIES += len(fight_data["trophies"])
+    for trophy in fight_data["trophies"]:
+        farmer_id: str = str(trophy["farmer"]["id"])
+        PARTICIPANT_NAMES[farmer_id] = trophy["farmer"]["name"]
+        trophies: dict[str, str] = TROPHIES_BY_FARMER.setdefault(farmer_id, {})
+        trophy_id: str = str(trophy["trophy"])
+        trophies[trophy_id] = trophy["name"]
+
+    for entity in fight_data["data"]["leeks"]:
+        if entity["type"] == ENTITY_CHEST:
+            TOTAL_CHESTS += 1
+
+    winners, losers = get_fight_results(fight_data, participants)
+    ranking_keys: tuple[str, str] = (
+        RANKING_KEY_BY_TYPE_AND_BUILD[(None, build_type)],
+        RANKING_KEY_BY_TYPE_AND_BUILD[(fight_data["type"], build_type)],
+    )
+    if CHESTS_KEY in winners or CHESTS_KEY in losers:
+        PARTICIPANT_NAMES[CHESTS_KEY] = CHESTS_KEY
+    for ranking_key in ranking_keys:
+        update_scores(winners, losers, SCORES[ranking_key])
+    if fight_data["type"] == FIGHT_TYPE_WAR:
+        update_war_relationships(fight_data, participants)
+
+
+def signed_integer(value: int) -> str:
+    return f"{value:+d}"
+
+
+def print_scores(title: str, scores: Scores, previous_scores: Scores) -> None:
+    """Affiche les scores par ELO, avec leur évolution depuis le lancement précédent."""
     ELOs, COUNT, WINS = scores["ELOs"], scores["COUNT"], scores["WINS"]
+    previous_ELOs = previous_scores["ELOs"]
+    previous_COUNT = previous_scores["COUNT"]
+    previous_WINS = previous_scores["WINS"]
     print(title)
     if not ELOs:
         print("Aucun combat comptabilisé.")
         return
 
-    max_length = max(len(name) for name in ELOs.keys())
-    print(f"""{"Poireau".ljust(max_length)} | Talent  | Nb de combats | Nb de victoires""")
-    for name in sorted(ELOs.keys(), key=lambda x: ELOs[x], reverse=True):
-        elo = round(ELOs[name], ELO_DISPLAY_PRECISION)
-        nb_combats = COUNT[name]
-        nb_win = WINS[name]
-        print(f"{name.ljust(max_length)} | {str(elo).ljust(7)} | {str(nb_combats).ljust(13)} | {nb_win}")
+    participant_ids: list[str] = sorted(
+        ELOs,
+        key=lambda participant_id: (
+            -ELOs[participant_id],
+            PARTICIPANT_NAMES[participant_id].casefold(),
+            participant_id,
+        ),
+    )
+    max_length: int = max(
+        len(f"{PARTICIPANT_NAMES[participant_id]} [{participant_id}]")
+        if participant_id != CHESTS_KEY
+        else len(CHESTS_KEY)
+        for participant_id in participant_ids
+    )
+    print(f"""{"Éleveur".ljust(max_length)} | ELO (écart)       | Combats (écart) | Victoires (écart)""")
+    for participant_id in participant_ids:
+        display_name: str = (
+            CHESTS_KEY
+            if participant_id == CHESTS_KEY
+            else f"{PARTICIPANT_NAMES[participant_id]} [{participant_id}]"
+        )
+        current_elo: float = ELOs[participant_id]
+        previous_elo: float = previous_ELOs.get(participant_id, ELO_INITIAL)
+        elo_delta: float = current_elo - previous_elo
+        fight_delta: int = COUNT[participant_id] - previous_COUNT.get(participant_id, 0)
+        win_delta: int = WINS[participant_id] - previous_WINS.get(participant_id, 0)
+        print(
+            f"{display_name.ljust(max_length)} | "
+            f"{current_elo:7.2f} ({elo_delta:+.2f}) | "
+            f"{COUNT[participant_id]:7d} ({signed_integer(fight_delta):>4}) | "
+            f"{WINS[participant_id]:10d} ({signed_integer(win_delta):>4})"
+        )
 
-if __name__ == "__main__":
+
+def get_partner_rank(
+    participant_id: str,
+    pairs: WarPairs,
+    best: bool,
+) -> tuple[str, float, int, int] | None:
+    """Sélectionne le partenaire au meilleur ou au pire taux, puis aux égalités."""
+    partner_stats: dict[str, PairStats] = pairs.get(participant_id, {})
+    if not partner_stats:
+        return None
+
+    def sort_key(item: tuple[str, PairStats]) -> tuple[float, int, int]:
+        partner_id, stats = item
+        rate: float = stats["WINS"] / stats["FIGHTS"]
+        return (
+            -rate if best else rate,
+            -stats["FIGHTS"],
+            int(partner_id),
+        )
+
+    partner_id, stats = min(partner_stats.items(), key=sort_key)
+    rate = stats["WINS"] / stats["FIGHTS"]
+    return partner_id, rate, stats["WINS"], stats["FIGHTS"]
+
+
+def format_partner(partner: tuple[str, float, int, int] | None) -> str:
+    if partner is None:
+        return "—"
+    partner_id, rate, wins, fights = partner
+    return (
+        f"{PARTICIPANT_NAMES[partner_id]} [{partner_id}] "
+        f"{rate:.1%} ({wins}/{fights})"
+    )
+
+
+def print_war_relationships() -> None:
+    """Affiche les relations des guerres traitées pendant l'exécution courante."""
+    participant_ids: set[str] = WAR_ALLIES.keys() | WAR_ENEMIES.keys()
+    print("Relations de guerre — exécution courante, builds imposé et libre combinés")
+    if not participant_ids:
+        print("Aucune guerre comptabilisée.")
+        return
+
+    for participant_id in sorted(
+        participant_ids,
+        key=lambda key: (PARTICIPANT_NAMES[key].casefold(), int(key)),
+    ):
+        best_ally: tuple[str, float, int, int] | None = get_partner_rank(
+            participant_id, WAR_ALLIES, best=True
+        )
+        worst_ally: tuple[str, float, int, int] | None = get_partner_rank(
+            participant_id, WAR_ALLIES, best=False
+        )
+        best_enemy: tuple[str, float, int, int] | None = get_partner_rank(
+            participant_id, WAR_ENEMIES, best=True
+        )
+        worst_enemy: tuple[str, float, int, int] | None = get_partner_rank(
+            participant_id, WAR_ENEMIES, best=False
+        )
+        name: str = f"{PARTICIPANT_NAMES[participant_id]} [{participant_id}]"
+        print(
+            f"{name}: meilleur allié {format_partner(best_ally)} ; "
+            f"pire allié {format_partner(worst_ally)} ; "
+            f"meilleur ennemi {format_partner(best_enemy)} ; "
+            f"pire ennemi {format_partner(worst_enemy)}"
+        )
+
+
+def print_trophies() -> None:
+    """Affiche le total de l'exécution et les trophées obtenus par éleveur."""
+    print(f"Nombre de trophées obtenus pendant cette exécution : {TOTAL_TROPHIES}")
+    for farmer_id in sorted(
+        TROPHIES_BY_FARMER,
+        key=lambda key: (PARTICIPANT_NAMES[key].casefold(), int(key)),
+    ):
+        name: str = f"{PARTICIPANT_NAMES[farmer_id]} [{farmer_id}]"
+        print(name)
+        for trophy_id, trophy_name in sorted(
+            TROPHIES_BY_FARMER[farmer_id].items(),
+            key=lambda item: (item[1], int(item[0])),
+        ):
+            print(f"  {trophy_name} (#{trophy_id})")
+
+
+def main() -> None:
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    validate_build_ranges()
 
-    BRs: dict[str, dict[str, Any]] | dict[int, dict[str, Any]]
+    fights: dict[str, FightData] | dict[int, FightData]
     if DATA_PATH:
         with open(DATA_PATH, "r", encoding="utf-8") as f:
-            BRs = json.load(f)
+            fights = cast(dict[str, FightData], json.load(f))
     else:
-        start = int(input("ID de début : "))
-        end = int(input("ID de fin : "))
-        BRs = get_BRs_data(start, end)
+        start: int = int(input("ID de début : "))
+        end: int = int(input("ID de fin : "))
+        fights = get_fights_data(start, end)
 
-    for br_data in BRs.values(): # L'ordre des combats influence les ELO.
-        analyse_BR(br_data)
+    for fight_data in fights.values(): # L'ordre des combats influence les ELO.
+        analyse_fight(fight_data)
 
-    print_scores("Général", Scores(ELOs=ELOs, COUNT=COUNT, WINS=WINS))
-    for fight_type, title in FIGHT_TYPE_NAMES.items():
+    for definition in RANKING_DEFINITIONS:
         print()
-        print_scores(title, SCORES_BY_TYPE[fight_type])
+        print_scores(
+            definition["title"],
+            SCORES[definition["key"]],
+            PREVIOUS_SCORES[definition["key"]],
+        )
 
     print()
-    print(f'Nombre de trophées débloqués : {TOTAL_TROPHIES}')
-    print(f'Nombre de coffres apparus : {TOTAL_CHESTS}')
+    print_war_relationships()
+    print()
+    print_trophies()
+    print(f"Nombre de coffres apparus : {TOTAL_CHESTS}")
 
+    saved_results: SavedResults = {
+        "RANKINGS": SCORES,
+        "PARTICIPANT_NAMES": PARTICIPANT_NAMES,
+        "WAR_ALLIES": WAR_ALLIES,
+        "WAR_ENEMIES": WAR_ENEMIES,
+    }
     with open(RESULTS_OUTPUT_PATH, "w", encoding="utf-8") as f:
-        json.dump({"ELOs": ELOs, "COUNT": COUNT, "WINS": WINS,
-                   "BY_TYPE": {str(fight_type): scores for fight_type, scores in SCORES_BY_TYPE.items()}},
-                  f, indent=4, ensure_ascii=False)
+        json.dump(saved_results, f, indent=4, ensure_ascii=False)
+
+
+if __name__ == "__main__":
+    main()

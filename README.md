@@ -1,7 +1,12 @@
 # Python scripts for Leek Wars
 
-This repository provides Python scripts that use the Leek Wars API to
-collect public game data and produce statistics for the community.
+This repository provides Python tools for the Leek Wars community: one to
+analyse public fight data and one to maintain arena registrations for configured
+accounts.
+
+The fight analysis script uses public data without authentication. The arena
+registration script requires an API key for each account and documents this at
+the beginning of its source file.
 
 ## Evening fight analysis
 
@@ -20,12 +25,19 @@ Configure the constants at the top of the script before running:
   define the evening's rules. Item IDs are action **template** IDs, distinct from
   LeekScript's `WEAPON_*` and `CHIP_*` constants; each allowed ID has its API name
   beside it. Characteristics are upper bounds on players' initial stats.
+- `IMPOSED_BUILD_RANGES` and `FREE_BUILD_RANGES` classify fights by inclusive ID
+  ranges. Keep them disjoint and add every new event range before collecting or
+  replaying its fights. Imposed fights are checked against the rules above; free
+  fights are not checked against those build limits.
+- `MAX_RETRIES` sets the number of attempts for each fight report. Failed
+  downloads are logged and the downloader continues with the next fight.
 - `RESULTS_PATH` selects the saved scores to continue from. By default it reads
   `past_BR_results.json`; set it to `""` to start from zero. A configured file
-  must exist and contain global scores and `BY_TYPE` scores for all four modes.
-- `DATA_PATH = ""` prompts for an inclusive range of fight IDs to download and
-  filter. Set it to `RAW_DATA_OUTPUT_PATH` to replay the local archive instead.
-  Archives are already filtered and are replayed as-is, even if the rules change.
+  must use the current schema with all ten rankings and participant IDs.
+- `DATA_PATH` selects the input. It defaults to `RAW_DATA_OUTPUT_PATH` to replay
+  the local archive. Set it to `""` to enter an inclusive range of fight IDs to
+  download and filter. Archives are already filtered and are replayed as-is, but
+  each fight ID still needs a configured build range.
 
 The script checks players' weapon and chip use, but does not check summons' or
 chests' actions. It does not verify unused
@@ -38,10 +50,10 @@ does not use it; reconsider this if the allowed equipment changes.
 - In battle royales, surviving players win. In wars and colossus fights, all
   players in the officially winning team win, including its dead players.
 - Chests form one opponent, `Coffres`, with one participation per fight containing
-  chests. They win a chest hunt if at least one chest survives, and another mode
-  only if a chest survives and no player survives. Otherwise they lose. When
-  chests win, all players lose; when every chest is dead in a chest hunt, surviving
-  players win.
+  chests. In a BR, surviving chests and surviving players all win. In a chest hunt,
+  surviving chests win and all players lose; if every chest dies, surviving players
+  win. In wars and colossus fights, chests win only if one survives and no player
+  survives.
 - Every participant is counted, even without a winner. Without a winner, existing
   ELOs stay unchanged and nobody gains a victory. New participants start at
   `ELO_INITIAL` (1500).
@@ -51,10 +63,14 @@ does not use it; reconsider this if the allowed equipment changes.
   are K = 15, base = 10 and scale = 400. All pairs use pre-fight ratings; transfers
   accumulate, so 15 is a bound per pair, not per fight.
 
-The script maintains independent overall and per-mode rankings. Participants
-are identified by their displayed names, so renaming a leek changes its entry.
-Downloaded fights are processed by ascending ID; archive fights follow their
-JSON insertion order. Fight order affects ELOs.
+The script maintains ten independent rankings: general, war, BR, colossus and
+chest hunt, each split by build. Participants are keyed by breeder ID and shown
+with the breeder's name. Rankings display ELO, fights and wins with their changes
+since the saved results were loaded. War partner rates use only wars processed
+in the current run and combine both builds; ties count as played fights without
+adding a win. Downloaded fights are processed by
+ascending ID; archive fights follow their JSON insertion order. Fight order
+affects ELOs.
 
 ### Saved files
 
@@ -63,43 +79,59 @@ Paths are relative to the script's directory when it is run directly:
 - `RAW_DATA_OUTPUT_PATH` (`BRs_raw_data.json`) is overwritten when downloading.
   It retains accepted fights but discards actions, the map, operation counts and
   the report. Intermediate saves occur at IDs divisible by `CHECKPOINT_INTERVAL`
-  (500), when the report was retrieved successfully.
+  (500).
 - `RESULTS_OUTPUT_PATH` (`past_BR_results.json`) is overwritten with the updated
-  global and per-mode scores after each run, regardless of the input paths.
-- `ERROR_LOG_PATH` (`errors.log`) lists reports unavailable after `MAX_RETRIES`
-  attempts. It is rewritten only when retrieval errors occurred in this run.
+  rankings, participant names and war partner statistics from the current run,
+  regardless of the input paths. War partner statistics start empty on every run
+  and are not loaded from the previous results file.
+- `ERROR_LOG_PATH` (`errors.log`) is rewritten when report downloads fail after
+  all attempts. Entries include the fight ID and API or connection error, with
+  the response body for HTTP errors.
 
 When continuing saved scores, process only fights not already counted: aggregate
 scores do not store fight IDs or detect duplicates. For a complete local replay,
 set `RESULTS_PATH = ""` and `DATA_PATH = RAW_DATA_OUTPUT_PATH`. The displayed
-trophy and chest totals cover the current run only; chest totals count individual
-chests that appeared, whether opened or not.
+trophy details and totals cover the current run only. Chest totals count
+individual chests that appeared, whether opened or not.
+
+## Continuous arena registration
+
+Copy `keys.env.example` to `keys.env` and replace the placeholders. For each
+account, repeat its prefix on two lines: the API key first, then the leek ID.
+`keys.env` is ignored by Git. Run the script from the repository root:
+
+```powershell
+Copy-Item keys.env.example keys.env
+python -m pip install requests
+python "Soirées BR/register_arena_br.py"
+```
+
+Set `REQUESTED_MODE` in the script to `"Battle Royale"` or `"War"` (Guerre). It
+keeps running, checks accounts in sequence, and limits all API requests to one
+per second total. Each check sends a status `GET`; if an account is no longer
+registered, a separate registration `POST` is sent through the same limit.
+Press `Ctrl+C` to stop it.
 
 ## API usage and Terms of Use
 
-The [Leek Wars Terms of Use](https://leekwars.com/conditions) now explicitly
-allow automation, including through the public API and the official MCP
-server. Third-party scripts are therefore no longer described as merely
-tolerated: creating, using and distributing them is allowed within the
-limits set out in the terms.
+The [Leek Wars Terms of Use](https://leekwars.com/conditions) allow automation
+through external tools, subject to their limits. The scripts here use the API
+in different ways:
 
-The scripts in this repository fit that permitted use:
+- The analysis script downloads public fight reports without authentication
+  and processes them locally.
+- The arena registration helper uses each configured account's API key to
+  check its registration and register it when needed. It does not automate
+  fights, farming or resource acquisition.
 
-- They access information publicly exposed by the API, without authentication.
-- They analyse game data locally rather than controlling player accounts.
-- They do not exploit bugs, bypass game restrictions or provide prohibited
-  advantages.
-- They do not automate farming or acquire in-game resources.
+Use only credentials for accounts you are authorized to manage. Avoid excessive
+request volumes, respect other players' privacy and follow the current Terms of
+Use. Leek Wars may restrict API access if its use disrupts the service.
 
-Their purpose is to provide useful statistics and analysis tools for the
-whole community. They have also been shared on the
+These community-maintained tools provide fight analysis and arena registration
+support. The analysis script has also been shared on the
 [official forum](https://leekwars.com/forum/category-6/topic-10448/page-7#message-69207),
-where the discussion provides context about their use.
-
-The absence of authentication is not, by itself, a guarantee that every
-possible use is permitted. Users must still avoid excessive request volumes,
-respect other players' privacy and comply with the current Terms of Use.
-Leek Wars may restrict API access if its use disrupts the service.
+where the discussion provides context about its use.
 
 These scripts are community-maintained and are not official Leek Wars tools.
 
