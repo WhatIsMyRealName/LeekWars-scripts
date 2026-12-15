@@ -95,6 +95,7 @@ class Farmer(TypedDict):
 class FightLeek(TypedDict):
     id: int
     name: str
+    level: int
     farmer: int
 
 class FightChest(TypedDict):
@@ -157,7 +158,7 @@ RANKING_KEY_BY_TYPE_AND_BUILD: dict[tuple[int | None, BuildType], str] = {
 }
 
 RESULTS_PATH: str = RESULTS_OUTPUT_PATH # Résultats à reprendre ; vide pour repartir de zéro.
-DATA_PATH: str = RAW_DATA_OUTPUT_PATH # Archive déjà filtrée ; vide pour télécharger une plage d'identifiants.
+DATA_PATH: str = "" # RAW_DATA_OUTPUT_PATH # Archive déjà filtrée ; vide pour télécharger une plage d'identifiants.
 results_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), RESULTS_PATH)
 if RESULTS_PATH:
     with open(results_path, "r", encoding="utf-8") as f:
@@ -242,9 +243,17 @@ def is_garden_fight(data: FightData) -> bool:
 def is_valid_imposed_build(data: FightData) -> bool:
     """Vérifie les caractéristiques initiales et les objets utilisés en build imposé."""
     # La RAM et les cœurs ne sont pas contrôlés.
+    exempt_farmer_ids: set[int] = {
+        farmer["id"]
+        for farmers in (data["farmers1"], data["farmers2"])
+        for farmer in (farmers.values() if isinstance(farmers, dict) else farmers)
+        if farmer["name"] == "Legumatore"
+    }
     player_ids: set[int] = set()
     for leek in data["data"]["leeks"]:
         if leek["type"] != ENTITY_LEEK:
+            continue
+        if leek["level"] < 99 or leek["farmer"] in exempt_farmer_ids:
             continue
         player_ids.add(leek["id"])
         for carac, maximum in CARACS.items():
@@ -345,6 +354,22 @@ def get_fight_results(
     participants: FightParticipants,
 ) -> tuple[list[str], list[str]]:
     """Renvoie les éleveurs et les coffres gagnants et perdants du combat."""
+    eligible_leek_ids: set[str] = {
+        str(leek["id"])
+        for leeks in (fight_data["leeks1"], fight_data["leeks2"])
+        for leek in leeks
+        if "farmer" in leek
+        and leek["level"] >= 99
+        and participants["names"][str(leek["farmer"])] != "Legumatore"
+    }
+    eligible_teams: list[list[str]] = [
+        [
+            participants["owner_by_leek_id"][str(leek["id"])]
+            for leek in leeks if str(leek["id"]) in eligible_leek_ids
+        ]
+        for leeks in (fight_data["leeks1"], fight_data["leeks2"])
+    ]
+    team1, team2 = eligible_teams
     dead: dict[str, bool] = cast(dict[str, bool], fight_data["data"]["dead"])
     chest_ids: set[str] = dead.keys() - participants["owner_by_leek_id"].keys()
     chests_alive: bool = any(not dead[chest_id] for chest_id in chest_ids)
@@ -354,7 +379,7 @@ def get_fight_results(
         fight_data["type"] == FIGHT_TYPE_CHEST_HUNT
         or (fight_data["type"] != FIGHT_TYPE_BATTLE_ROYALE and not players_alive)
     ):
-        return [CHESTS_KEY], participants["team1"] + participants["team2"]
+        return [CHESTS_KEY], team1 + team2
 
     winners: list[str] = []
     losers: list[str] = []
@@ -362,14 +387,16 @@ def get_fight_results(
         # Toute l'équipe officiellement gagnante gagne, même ses joueurs morts.
         if fight_data["winner"] == WINNER_TEAM_1:
             # Les coffres sont ajoutés ensuite aux résultats, sans modifier les équipes.
-            winners, losers = participants["team1"].copy(), participants["team2"].copy()
+            winners, losers = team1, team2
         elif fight_data["winner"] == WINNER_TEAM_2:
-            winners, losers = participants["team2"].copy(), participants["team1"].copy()
+            winners, losers = team2, team1
         else:
-            losers = participants["team1"] + participants["team2"]
+            losers = team1 + team2
     else:
         # En BR et en chasse aux coffres, les poireaux survivants gagnent.
         for leek_id, owner_id in participants["owner_by_leek_id"].items():
+            if leek_id not in eligible_leek_ids:
+                continue
             if dead[leek_id]:
                 losers.append(owner_id)
             else:

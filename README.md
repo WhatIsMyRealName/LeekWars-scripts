@@ -100,8 +100,8 @@ Copy `keys.env.example` to `keys.env` and replace the placeholders. For each
 account, repeat its prefix on two lines: the API key first, then the leek ID.
 `keys.env` is ignored by Git. Run the script from the repository root:
 
-```powershell
-Copy-Item keys.env.example keys.env
+```
+cp keys.env.example keys.env
 python -m pip install requests
 python "Soirées BR/register_arena_br.py"
 ```
