@@ -12,11 +12,12 @@ import requests
 # Collecte sans authentification ; tous les délais sont en secondes.
 API_BASE: str = "https://leekwars.com/api"
 REQUEST_TIMEOUT: float = 10.0
-DELAY_OK: float = 0.01
-DELAY_ERROR: float = 0.10
+DELAY_OK: float = 0.3
+DELAY_ERROR: float = 1.0
 MAX_RETRIES: int = 3 # Nombre total de tentatives par combat.
 CHECKPOINT_INTERVAL: int = 500 # Sauvegarde aux identifiants multiples de cette valeur.
-RAW_DATA_OUTPUT_PATH: str = "BRs_raw_data.json"
+DOWNLOAD_RANGE: tuple[int, int] = (55962233, 55968338)  # Bornes incluses.
+RAW_DATA_OUTPUT_PATH: str = "BRs_raw_data_2026_12_16.json"
 RESULTS_OUTPUT_PATH: str = "past_BR_results.json"
 ERROR_LOG_PATH: str = "errors.log"
 
@@ -39,7 +40,7 @@ AUTHORIZED_FIGHT_TYPES: set[int] = {FIGHT_TYPE_BATTLE_ROYALE, FIGHT_TYPE_WAR, FI
 CHESTS_KEY: str = "Coffres"
 BuildType = Literal["impose", "libre"]
 IMPOSED_BUILD_RANGES: tuple[tuple[int, int], ...] = ((51308657, 51309148),(53894727, 53895423))
-FREE_BUILD_RANGES: tuple[tuple[int, int], ...] = ((53895424, 53896732),)
+FREE_BUILD_RANGES: tuple[tuple[int, int], ...] = ((53895424, 53896732), DOWNLOAD_RANGE)
 BUILD_RANGES: dict[BuildType, tuple[tuple[int, int], ...]] = {
     "impose": IMPOSED_BUILD_RANGES,
     "libre": FREE_BUILD_RANGES,
@@ -91,6 +92,19 @@ class Scores(TypedDict):
 class Farmer(TypedDict):
     id: int
     name: str
+
+# Comptes secondaires observés dans les archives, d'après farmer/get.
+REFRESH_LINKED_ACCOUNTS: bool = True
+MAIN_ACCOUNTS: dict[int, Farmer] = {
+    32079: {"id": 16963, "name": "Sycareus"},
+    50168: {"id": 34958, "name": "tagadanar"},
+    122557: {"id": 34958, "name": "tagadanar"},
+    62012: {"id": 58516, "name": "Mageas"},
+    67497: {"id": 58516, "name": "Mageas"},
+    99628: {"id": 87938, "name": "hypernavet"},
+    123228: {"id": 87938, "name": "hypernavet"},
+    127563: {"id": 66495, "name": "OPM"},
+}
 
 class FightLeek(TypedDict):
     id: int
@@ -158,7 +172,7 @@ RANKING_KEY_BY_TYPE_AND_BUILD: dict[tuple[int | None, BuildType], str] = {
 }
 
 RESULTS_PATH: str = RESULTS_OUTPUT_PATH # Résultats à reprendre ; vide pour repartir de zéro.
-DATA_PATH: str = "" # RAW_DATA_OUTPUT_PATH # Archive déjà filtrée ; vide pour télécharger une plage d'identifiants.
+DATA_PATH: str = ""  # Archive déjà filtrée ; vide pour télécharger DOWNLOAD_RANGE.
 results_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), RESULTS_PATH)
 if RESULTS_PATH:
     with open(results_path, "r", encoding="utf-8") as f:
@@ -173,7 +187,26 @@ WAR_ENEMIES: WarPairs = {}
 PREVIOUS_SCORES: dict[str, Scores] = deepcopy(SCORES)
 TOTAL_TROPHIES: int = 0 # Totaux de cette exécution uniquement.
 TOTAL_CHESTS: int = 0
+CHESTS_OUTSIDE_HUNTS: int = 0
 TROPHIES_BY_FARMER: dict[str, dict[str, str]] = {}
+
+SINGLE_FIGHT_BY_FARMER: dict[str, int | None] = {}
+
+
+def refresh_linked_accounts(ids: set[int]) -> None:
+    """Consulte chaque profil public une fois avant le calcul des scores."""
+    with requests.Session() as session:
+        for farmer_id in sorted(ids):
+            response = session.get(f"{API_BASE}/farmer/get/{farmer_id}", timeout=REQUEST_TIMEOUT)
+            response.raise_for_status()
+            links = response.json()["farmer"]["linked_accounts"]
+            main = next((account for account in (links or []) if account["main"]), None)
+            if main and main["id"] != farmer_id:
+                MAIN_ACCOUNTS[farmer_id] = {"id": main["id"], "name": main["name"]}
+            else:
+                MAIN_ACCOUNTS.pop(farmer_id, None)
+            time.sleep(DELAY_OK)
+
 
 def get_fight_data(fight_id: int) -> FightData:
     """Télécharge un rapport public."""
@@ -323,11 +356,11 @@ class FightParticipants(TypedDict):
 
 def get_fight_participants(fight_data: FightData) -> FightParticipants:
     """Associe chaque poireau à l'ID et au nom de son éleveur."""
-    farmer_names: dict[str, str] = {}
+    farmers_by_id: dict[int, Farmer] = {}
     for farmer_group in (fight_data["farmers1"], fight_data["farmers2"]):
         farmers = farmer_group.values() if isinstance(farmer_group, dict) else farmer_group
         for farmer in farmers:
-            farmer_names[str(farmer["id"])] = farmer["name"]
+            farmers_by_id[farmer["id"]] = MAIN_ACCOUNTS.get(farmer["id"], farmer)
 
     names: dict[str, str] = {}
     owner_by_leek_id: dict[str, str] = {}
@@ -337,9 +370,10 @@ def get_fight_participants(fight_data: FightData) -> FightParticipants:
         for leek in leeks:
             if "farmer" not in leek:
                 continue
-            owner_id: str = str(leek["farmer"])
+            owner = farmers_by_id[leek["farmer"]]
+            owner_id = str(owner["id"])
             team.append(owner_id)
-            names[owner_id] = farmer_names[owner_id]
+            names[owner_id] = owner["name"]
             owner_by_leek_id[str(leek["id"])] = owner_id
     return FightParticipants(
         names=names,
@@ -359,8 +393,8 @@ def get_fight_results(
         for leeks in (fight_data["leeks1"], fight_data["leeks2"])
         for leek in leeks
         if "farmer" in leek
-        and leek["level"] >= 99
-        and participants["names"][str(leek["farmer"])] != "Legumatore"
+        # and leek["level"] >= 99
+        # and participants["names"][participants["owner_by_leek_id"][str(leek["id"])]] != "Legumatore"
     }
     eligible_teams: list[list[str]] = [
         [
@@ -410,7 +444,7 @@ def get_fight_results(
 
 
 def update_scores(winners: list[str], losers: list[str], scores: Scores) -> None:
-    """Compte une participation par éleveur et transfère les ELO entre résultats opposés."""
+    """Compte chaque poireau séparément et transfère les ELO entre résultats opposés."""
     ELOs, COUNT, WINS = scores["ELOs"], scores["COUNT"], scores["WINS"]
     participants: list[str] = winners + losers
     for participant_id in participants:
@@ -427,6 +461,8 @@ def update_scores(winners: list[str], losers: list[str], scores: Scores) -> None
     for winner in winners:
         WINS[winner] += 1
         for loser in losers:
+            if winner == loser:
+                continue
             elo_diff: float = ELO_K_FACTOR * (1 - p(ELOs[winner] - ELOs[loser]))
             elo_changes[winner] += elo_diff
             elo_changes[loser] -= elo_diff
@@ -441,6 +477,8 @@ def update_pair(
     participant_won: bool,
 ) -> None:
     """Ajoute le résultat d'un combat partagé à un partenaire."""
+    if participant_id == partner_id:
+        return
     partners: dict[str, PairStats] = pairs.setdefault(participant_id, {})
     stats: PairStats = partners.setdefault(partner_id, PairStats(FIGHTS=0, WINS=0))
     stats["FIGHTS"] += 1
@@ -470,22 +508,28 @@ def update_war_relationships(fight_data: FightData, participants: FightParticipa
 
 def analyse_fight(fight_data: FightData) -> None:
     """Met à jour les classements, les relations de guerre et les trophées."""
-    global TOTAL_TROPHIES, TOTAL_CHESTS
+    global TOTAL_TROPHIES, TOTAL_CHESTS, CHESTS_OUTSIDE_HUNTS
     build_type: BuildType = get_build_type(fight_data["id"])
     participants: FightParticipants = get_fight_participants(fight_data)
     PARTICIPANT_NAMES.update(participants["names"])
 
+    for owner_id in participants["owner_by_leek_id"].values():
+        SINGLE_FIGHT_BY_FARMER[owner_id] = None if owner_id in SINGLE_FIGHT_BY_FARMER else fight_data["id"]
+
     TOTAL_TROPHIES += len(fight_data["trophies"])
     for trophy in fight_data["trophies"]:
-        farmer_id: str = str(trophy["farmer"]["id"])
-        PARTICIPANT_NAMES[farmer_id] = trophy["farmer"]["name"]
+        farmer = MAIN_ACCOUNTS.get(trophy["farmer"]["id"], trophy["farmer"])
+        farmer_id = str(farmer["id"])
+        PARTICIPANT_NAMES[farmer_id] = farmer["name"]
         trophies: dict[str, str] = TROPHIES_BY_FARMER.setdefault(farmer_id, {})
         trophy_id: str = str(trophy["trophy"])
         trophies[trophy_id] = trophy["name"]
 
-    for entity in fight_data["data"]["leeks"]:
-        if entity["type"] == ENTITY_CHEST:
-            TOTAL_CHESTS += 1
+    chests = sum(entity["type"] == ENTITY_CHEST for entity in fight_data["data"]["leeks"])
+    TOTAL_CHESTS += chests
+    if chests and fight_data["type"] != FIGHT_TYPE_CHEST_HUNT:
+        CHESTS_OUTSIDE_HUNTS += chests
+        print(f"Combat {fight_data['id']} : {chests} coffre{'s' if chests > 1 else ''}")
 
     winners, losers = get_fight_results(fight_data, participants)
     ranking_keys: tuple[str, str] = (
@@ -641,9 +685,16 @@ def main() -> None:
         with open(DATA_PATH, "r", encoding="utf-8") as f:
             fights = cast(dict[str, FightData], json.load(f))
     else:
-        start: int = int(input("ID de début : "))
-        end: int = int(input("ID de fin : "))
-        fights = get_fights_data(start, end)
+        fights = get_fights_data(*DOWNLOAD_RANGE)
+
+    if REFRESH_LINKED_ACCOUNTS:
+        ids = {leek["farmer"] for fight in fights.values()
+               for team in (fight["leeks1"], fight["leeks2"]) for leek in team if "farmer" in leek}
+        ids.update(int(key) for key in PARTICIPANT_NAMES if key != CHESTS_KEY)
+        ids.update(MAIN_ACCOUNTS)
+        refresh_linked_accounts(ids)
+    if any(str(key) in PARTICIPANT_NAMES for key in MAIN_ACCOUNTS):
+        raise ValueError("Comptes secondaires dans les scores sauvegardés. Rejouez les archives depuis zéro.")
 
     for fight_data in fights.values(): # L'ordre des combats influence les ELO.
         analyse_fight(fight_data)
@@ -657,10 +708,15 @@ def main() -> None:
         )
 
     print()
+    tourists = [key for key, fight_id in SINGLE_FIGHT_BY_FARMER.items() if fight_id is not None]
+    print(f"Touristes de cette exécution ({len(tourists)})")
+    for key in sorted(tourists, key=lambda k: PARTICIPANT_NAMES[k].casefold()):
+        print(f"{PARTICIPANT_NAMES[key]} [{key}] — combat {SINGLE_FIGHT_BY_FARMER[key]}")
+    print()
     print_war_relationships()
     print()
     print_trophies()
-    print(f"Nombre de coffres apparus : {TOTAL_CHESTS}")
+    print(f"Nombre de coffres apparus : {TOTAL_CHESTS} (dont {CHESTS_OUTSIDE_HUNTS} hors chasses)")
 
     saved_results: SavedResults = {
         "RANKINGS": SCORES,

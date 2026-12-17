@@ -8,7 +8,7 @@ The fight analysis script uses public data without authentication. The arena
 registration script requires an API key for each account and documents this at
 the beginning of its source file.
 
-## Evening fight analysis
+## Battle royale evening analysis
 
 [`Soirées BR/BR_analysis.py`](Soir%C3%A9es%20BR/BR_analysis.py) analyses garden
 battle royales, wars, chest hunts and colossus fights. It requires Python 3.10+
@@ -34,9 +34,9 @@ Configure the constants at the top of the script before running:
 - `RESULTS_PATH` selects the saved scores to continue from. By default it reads
   `past_BR_results.json`; set it to `""` to start from zero. A configured file
   must use the current schema with all ten rankings and participant IDs.
-- `DATA_PATH` selects the input. It defaults to `RAW_DATA_OUTPUT_PATH` to replay
-  the local archive. Set it to `""` to enter an inclusive range of fight IDs to
-  download and filter. Archives are already filtered and are replayed as-is, but
+- `DATA_PATH` selects the input. Set it to `RAW_DATA_OUTPUT_PATH` to replay
+  the local archive. The default `""` downloads and filters `DOWNLOAD_RANGE`
+  (55962233 through 55968338 inclusive, free build). Archives are already filtered and are replayed as-is, but
   each fight ID still needs a configured build range.
 
 The script checks players' weapon and chip use, but does not check summons' or
@@ -72,11 +72,31 @@ adding a win. Downloaded fights are processed by
 ascending ID; archive fights follow their JSON insertion order. Fight order
 affects ELOs.
 
+### Linked accounts and attendance
+
+`MAIN_ACCOUNTS` records declared secondary accounts found in the archives.
+By default, the script queries public `farmer/get/{id}` profiles once per
+breeder before scoring, including known secondary accounts. Set
+`REFRESH_LINKED_ACCOUNTS = False` for offline replay. The script uses the account marked `main` in
+`linked_accounts`. Lookups apply to this run only. A failed request stops scoring.
+Update the table before returning to offline use. If links change, rebuild the
+scores from the original fights in order. For the bundled data, start with
+`RESULTS_PATH = ""` and `DATA_PATH = "BRs_raw_data_2026_02_01.json"`, then resume
+with `RESULTS_PATH = RESULTS_OUTPUT_PATH` and `DATA_PATH = "BRs_raw_data_2026_09_30.json"`.
+
+Each eligible leek contributes one participation and its own result to the
+main account, even when several play in the same fight. ELO transfers and war
+partner statistics skip pairs belonging to the same breeder. Trophies also use
+the main account. The console lists “touristes” with exactly one participation
+across all modes and builds in the current run, including unranked participants.
+It reports the ID and chest count of each fight with chests outside chest hunts,
+then prints both the overall chest count and the subtotal outside hunts.
+
 ### Saved files
 
 Paths are relative to the script's directory when it is run directly:
 
-- `RAW_DATA_OUTPUT_PATH` (`BRs_raw_data.json`) is overwritten when downloading.
+- `RAW_DATA_OUTPUT_PATH` (`BRs_raw_data_2026_12_16.json`) is overwritten when downloading.
   It retains accepted fights but discards actions, the map, operation counts and
   the report. Intermediate saves occur at IDs divisible by `CHECKPOINT_INTERVAL`
   (500).
@@ -89,18 +109,20 @@ Paths are relative to the script's directory when it is run directly:
   the response body for HTTP errors.
 
 When continuing saved scores, process only fights not already counted: aggregate
-scores do not store fight IDs or detect duplicates. For a complete local replay,
+scores do not store fight IDs or detect duplicates. To replay the December archive alone after downloading it,
 set `RESULTS_PATH = ""` and `DATA_PATH = RAW_DATA_OUTPUT_PATH`. The displayed
 trophy details and totals cover the current run only. Chest totals count
 individual chests that appeared, whether opened or not.
 
 ## Continuous arena registration
 
+This should only be used during a battle royale evening.
+
 Copy `keys.env.example` to `keys.env` and replace the placeholders. For each
 account, repeat its prefix on two lines: the API key first, then the leek ID.
 `keys.env` is ignored by Git. Run the script from the repository root:
 
-```
+```bash
 cp keys.env.example keys.env
 python -m pip install requests
 python "Soirées BR/register_arena_br.py"
@@ -114,15 +136,14 @@ Press `Ctrl+C` to stop it.
 
 ## API usage and Terms of Use
 
-The [Leek Wars Terms of Use](https://leekwars.com/conditions) allow automation
+The [Leek Wars Terms of Use](https://leekwars.com/conditions) now allow automation
 through external tools, subject to their limits. The scripts here use the API
 in different ways:
 
-- The analysis script downloads public fight reports without authentication
+- The analysis script downloads *public* fight reports *without authentication*
   and processes them locally.
 - The arena registration helper uses each configured account's API key to
-  check its registration and register it when needed. It does not automate
-  fights, farming or resource acquisition.
+  check its registration and *register* it when needed.
 
 Use only credentials for accounts you are authorized to manage. Avoid excessive
 request volumes, respect other players' privacy and follow the current Terms of
@@ -137,7 +158,7 @@ These scripts are community-maintained and are not official Leek Wars tools.
 
 ## Official resources
 
-Leek Wars provides [API documentation](https://leekwars.com/help/api) and an
+Leek Wars provides its [API documentation](https://leekwars.com/help/api) and an
 [official MCP server](https://www.npmjs.com/package/@leek-wars/mcp).
 The [combat action documentation](https://leekwars.com/encyclopedia/fr/Documentation_sur_le_retour_des_API)
 also explains how to interpret fight reports.
